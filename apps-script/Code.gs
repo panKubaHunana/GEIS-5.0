@@ -9,30 +9,7 @@
  * 3) Spust funkci "setupSheet" (autorizuj pristup ke Gmailu a Tabulkam).
  * 4) Spust funkci "runParserTests" - v logu (Ctrl+Enter / "Protokol spusteni")
  *    musi byt "VSE OK". Tim si overis, ze parser pocita spravne.
- * 5) Spust funkci "createTimeTrigger" JEDNOU - zalozi oba casovace
- *    (objednavky kazdou minutu, uklid stop kazdych 15 minut).
- *
- * ============================================================================
- * VERZE 5.0 (6.12.2026) - ZABEZPECENI DAT ZAKAZNIKU
- * ============================================================================
- *  - Skript se do databaze (Firestore) PRIHLASUJE vlastnim uctem
- *    "skript" (Firebase Authentication, e-mail + heslo). E-mail a heslo jsou
- *    ve "Vlastnostech skriptu" (Nastaveni projektu), NIKDY ne v tomto kodu:
- *        FB_SCRIPT_EMAIL     = e-mail uctu skriptu
- *        FB_SCRIPT_PASSWORD  = jeho heslo
- *    Diky tomu muze byt databaze zamcena pro vsechny ostatni.
- *  - Navrh objednavky v appce nese ID e-mailu (dokument ma stejne ID jako
- *    zprava v Gmailu -> stejny e-mail se do appky nikdy nedostane dvakrat).
- *  - Tabulka uz NEUKLADA text e-mailu. Posledni sloupec = ID zpravy.
- *  - Po Potvrdit / Zamitnout v appce smaze casovac "cleanupTraces"
- *    (kazdych 15 min) e-mail TRVALE z Gmailu, radek z tabulky a navrh
- *    z databaze.
- *  - Pojistka 7 dni: vse starsi nez 7 dni se smaze, i kdyz to nikdo
- *    nepotvrdil. Zapne se AZ po prvnim rucnim spusteni "smazatStaraData".
- *  - Skript kazdych 5 minut zapise "jsem nazivu" (settings/scriptStatus).
- *    Kdyz to appka dlouho nevidi, ukaze varovani.
- *  - Trvale mazani e-mailu potrebuje sluzbu "Gmail API":
- *    v editoru vlevo "Sluzby" (+) -> Gmail API -> Pridat.
+ * 5) Spust funkci "createTimeTrigger" JEDNOU - zalozi casovac na kazdou minutu.
  *
  * ============================================================================
  * ZMENY VERZE 4.1 (22.7.2026) - OPRAVA SPATNE NACITANYCH POCTU PALET
@@ -95,7 +72,7 @@
  *   KH  = KH, HP, pul palety, pulpaleta, polopaleta, 1/2 palety, ½ palety,
  *         mala paletka, paletka, mala paleta
  *         Pulpaleta BEZ poctu ("½ palety", "1/2 palety", "pulpaleta") = 1 kus.
- *         "1 a ½ palety" = 1 cela paleta + 1 pulpaleta.
+ *         "1 a ½ palety" (ABICOR BINZEL) = 1 cela paleta + 1 pulpaleta.
  *         Stejne tak "2 a 1/2 palety", "3 a pul palety", "1,5 palety".
  *   PK  = balik, baliky, big box, bigbox, box, karton, krabice, vozik, PK,
  *         PKS, PCS
@@ -105,20 +82,12 @@
 var SHEET_ID = '1D1uE8Zs9_1l1joGrfpXaeG-DDHPG4C23MTp-Kj6dvLs';
 var LABEL_NAME = 'GEIS-SVOZY';            // stitek, ktery aplikuje Gmail filtr na preposlanou objednavku
 var LABEL_DONE = 'GEIS-SVOZY/Zpracovano'; // interni stitek - oznacuje uz zapsane emaily (brani duplicitam)
-var HEADERS = ['Datum/Cas', 'Zakaznik', 'FP', 'KH', 'PKS', 'JINE', 'Email', 'Stav', 'ID zpravy'];
-var MSG_ID_COL = 9; // sloupec I = ID zpravy v Gmailu (podle nej se maze radek)
+var HEADERS = ['Datum/Cas', 'Zakaznik', 'FP', 'KH', 'PKS', 'JINE', 'Email', 'Stav', 'Poznamka'];
 var MAX_THREADS_PER_BEH = 50;
 
 // ==== FAZE 2: zapis navrhu objednavky do dispecerske PWA (Firestore) ====
 var FIREBASE_PROJECT_ID = 'geis---svozy'; // z firebaseConfig v index.html appky
-// Verejny identifikator Firebase projektu (stejny jako v index.html). NENI to
-// heslo - pristup k datum hlidaji pravidla Firestore.
-var FIREBASE_API_KEY = 'AIzaSyDFYGCL-G3cd-nd5OkqOgc5laK-MsYACVk';
 var PENDING_IMPORTS_COLLECTION = 'pendingImports';
-
-// ==== VERZE 5.0: mazani stop ====
-var RETENTION_DAYS = 7;               // pojistka: starsi data se smazou vzdy
-var HEARTBEAT_EVERY_MIN = 5;          // jak casto skript hlasi "jsem nazivu"
 
 // Nejvyssi rozumny pocet kusu v jedne polozce. Vetsi cislo = skoro jiste
 // cena, PSC, telefon nebo cislo objednavky -> nepocita se (a e-mail se
@@ -145,15 +114,11 @@ function setupSheet() {
  */
 function createTimeTrigger() {
   ScriptApp.getProjectTriggers().forEach(function (t) {
-    var h = t.getHandlerFunction();
-    if (h === 'processSvozEmails' || h === 'cleanupTraces') {
+    if (t.getHandlerFunction() === 'processSvozEmails') {
       ScriptApp.deleteTrigger(t);
     }
   });
   ScriptApp.newTrigger('processSvozEmails').timeBased().everyMinutes(1).create();
-  // Uklid stop bezi zvlast a jen kazdych 15 minut - bezplatny ucet ma limit
-  // 90 minut behu casovacu denne a objednavky maji prednost.
-  ScriptApp.newTrigger('cleanupTraces').timeBased().everyMinutes(15).create();
 }
 
 /**
@@ -163,10 +128,6 @@ function processSvozEmails() {
   var ss = SpreadsheetApp.openById(SHEET_ID);
   var sheet = ss.getSheets()[0];
   if (sheet.getLastRow() === 0) setupSheet();
-  ensureIdHeader(sheet);
-
-  // "Jsem nazivu" pro appku (nejvys jednou za 5 minut, sam si to hlida).
-  writeHeartbeat();
 
   ensureDoneLabel();
   var doneLabel = GmailApp.getUserLabelByName(LABEL_DONE);
@@ -178,11 +139,6 @@ function processSvozEmails() {
   var rows = [];
 
   threads.forEach(function (thread) {
-    // VERZE 5.0: kdyz se navrh nepodari zapsat do appky (vypadek, spatne
-    // prihlaseni), vlakno se NEOZNACI jako zpracovane a zkusi se znovu za
-    // minutu. Diky ID zpravy jako ID dokumentu nevznikne duplicita.
-    var threadRows = [];
-    var threadOk = true;
     thread.getMessages().forEach(function (msg) {
       var body = msg.getPlainBody() || '';
 
@@ -213,9 +169,7 @@ function processSvozEmails() {
 
       // Do tabulky zapisujeme puvodni rozpoznane pocty (i u dovozu/data),
       // aby zustala stopa - do appky uz se ale neposilaji.
-      // VERZE 5.0: misto textu e-mailu se uklada jen ID zpravy.
-      var msgId = msg.getId();
-      threadRows.push([
+      rows.push([
         msg.getDate(),
         sender.name,
         result.rawCounts.FP,
@@ -224,7 +178,7 @@ function processSvozEmails() {
         result.rawCounts.JINE,
         sender.email,
         stav,
-        msgId
+        snippet
       ]);
 
       // Faze 2: posli navrh objednavky i do dispecerske appky.
@@ -238,17 +192,14 @@ function processSvozEmails() {
       }
 
       if (counts.FP + counts.KH + counts.PKS > 0) {
-        if (!pushPendingImport(counts, sender, dateStr, snippet, bodyFull, result.needsReview, msgId)) threadOk = false;
+        pushPendingImport(counts, sender, dateStr, snippet, bodyFull, result.needsReview);
       } else if (UNIT_MENTION.test(bodyOnlyText)) {
         // Bud se nepodarilo spocitat pocet, nebo je za poctem datum (jiny den).
         // Posleme navrh s nulami a vyzvou ke kontrole, at dispecer nic nepropasne.
-        if (!pushPendingImport(counts, sender, dateStr, snippet, bodyFull, true, msgId)) threadOk = false;
+        pushPendingImport(counts, sender, dateStr, snippet, bodyFull, true);
       }
     });
-    if (threadOk) {
-      Array.prototype.push.apply(rows, threadRows);
-      thread.addLabel(doneLabel);
-    }
+    thread.addLabel(doneLabel);
   });
 
   if (rows.length > 0) {
@@ -406,7 +357,7 @@ var FP_WORDS = [
 var KEYWORD_PATTERN = KH_WORDS + '|' + PK_WORDS + '|' + FP_WORDS;
 
 // Pulpaleta zapsana BEZ poctu ("½ palety", "1/2 palety", "pulpaleta",
-// "polopaleta"). Nekteri zakaznici takhle objednavaji bezne: "1 a ½ palety".
+// "polopaleta"). ABICOR BINZEL takhle objednava bezne: "1 a ½ palety".
 // Kdyz pred tim neni zadne cislo, pocita se jako 1 kus - viz vetev D.
 var HALF_ALONE = [
   '(?:½|1/2)[ \\t-]*palet' + LS,
@@ -418,7 +369,7 @@ var HALF_ALONE = [
 //  DRUH POPTAVKY: SVOZ (bereme) x DOVOZ prazdnych palet (nebereme)
 // ===========================================================================
 // Zakaznik obcas misto svozu objednava DODANI prazdnych palet, napr.:
-//   "bylo by mozne objednat 80 palet na patek 24.7.2026?"
+//   "bylo by mozne objednat 80 palet na patek 24.7.2026?"  (HRADECKA PEKARNA)
 // To NENI svoz - do dispecerske appky se takovy e-mail vubec neposila,
 // do tabulky se zapise se stavem "DOVOZ - nepocitano".
 //
@@ -571,7 +522,7 @@ function buildCountRegex() {
  * Uprava textu PRED pocitanim - prepise zapisy, ktere by jinak vysly spatne.
  *
  * 1) "1 a ½ palety"  ->  "1 palet, 1 pul palet"   (= 1 cela + 1 pulpaleta)
- *    Takhle objednavaji nekteri zakaznici. Bez toho by cislo pred "a" propadlo.
+ *    Takhle objednava napr. ABICOR BINZEL. Bez toho by cislo pred "a" propadlo.
  * 2) "1,5 palety" / "1.5 palety" -> stejny prepis (jedna a pul palety)
  */
 function normalizeText(text) {
@@ -770,122 +721,28 @@ function extractSender(text, msg) {
 function fsStr(v) { return { stringValue: String(v === null || v === undefined ? '' : v) }; }
 function fsInt(v) { return { integerValue: String(Math.round(v || 0)) }; }
 
-// ---------------------------------------------------------------------------
-//  PRIHLASENI SKRIPTU DO FIREBASE (verze 5.0)
-// ---------------------------------------------------------------------------
-// Skript se prihlasi jako bezny uzivatel Firebase Authentication (ucet
-// "skript", ktery zalozis v konzoli Firebase). Prihlasovaci token plati
-// 1 hodinu - drzime ho v cache 50 minut, takze se prihlasuje jen ~1x za hodinu.
-function getFirebaseIdToken(forceNew) {
-  var cache = CacheService.getScriptCache();
-  if (!forceNew) {
-    var cached = cache.get('fbIdToken');
-    if (cached) return cached;
-  }
-  var props = PropertiesService.getScriptProperties();
-  var email = props.getProperty('FB_SCRIPT_EMAIL');
-  var password = props.getProperty('FB_SCRIPT_PASSWORD');
-  if (!email || !password) {
-    throw new Error('Chybi FB_SCRIPT_EMAIL / FB_SCRIPT_PASSWORD ve Vlastnostech skriptu (Nastaveni projektu).');
-  }
-  var resp = UrlFetchApp.fetch(
-    'https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=' + FIREBASE_API_KEY,
-    {
-      method: 'post',
-      contentType: 'application/json',
-      payload: JSON.stringify({ email: email, password: password, returnSecureToken: true }),
-      muteHttpExceptions: true
-    });
-  if (resp.getResponseCode() !== 200) {
-    throw new Error('Prihlaseni skriptu do Firebase selhalo (HTTP ' + resp.getResponseCode() + '): ' + resp.getContentText());
-  }
-  var token = JSON.parse(resp.getContentText()).idToken;
-  cache.put('fbIdToken', token, 50 * 60);
-  return token;
-}
-
-var FS_BASE = 'https://firestore.googleapis.com/v1/projects/' + FIREBASE_PROJECT_ID + '/databases/(default)/documents';
-
-/**
- * Jeden prihlaseny pozadavek na Firestore REST API.
- * Vraci { code, body }. Pri 401 (prosly token) se jednou prihlasi znovu.
- */
-function firestoreRequest(method, path, payload) {
-  var doFetch = function (token) {
-    var options = {
-      method: method,
-      headers: { Authorization: 'Bearer ' + token },
-      muteHttpExceptions: true
-    };
-    if (payload !== undefined) {
-      options.contentType = 'application/json';
-      options.payload = JSON.stringify(payload);
-    }
-    return UrlFetchApp.fetch(FS_BASE + path, options);
+function firestoreCreateDoc(collectionName, fields) {
+  var url = 'https://firestore.googleapis.com/v1/projects/' + FIREBASE_PROJECT_ID +
+    '/databases/(default)/documents/' + collectionName;
+  var options = {
+    method: 'post',
+    contentType: 'application/json',
+    payload: JSON.stringify({ fields: fields }),
+    muteHttpExceptions: true
   };
-  var resp = doFetch(getFirebaseIdToken(false));
-  if (resp.getResponseCode() === 401) resp = doFetch(getFirebaseIdToken(true));
-  var text = resp.getContentText();
-  var body = null;
-  try { body = text ? JSON.parse(text) : null; } catch (e) { body = text; }
-  return { code: resp.getResponseCode(), body: body };
-}
-
-/**
- * Zalozi dokument. Kdyz je zadane docId, pouzije ho jako ID dokumentu
- * (ID zpravy z Gmailu). Vraci true, kdyz je dokument v databazi
- * (i kdyz uz tam byl z minuleho behu - HTTP 409).
- */
-function firestoreCreateDoc(collectionName, fields, docId) {
-  var path = '/' + collectionName + (docId ? '?documentId=' + encodeURIComponent(docId) : '');
-  var r;
-  try {
-    r = firestoreRequest('post', path, { fields: fields });
-  } catch (e) {
-    Logger.log('Firestore zapis selhal: ' + e.message);
-    return false;
+  var resp = UrlFetchApp.fetch(url, options);
+  var code = resp.getResponseCode();
+  if (code < 200 || code >= 300) {
+    Logger.log('Firestore zapis selhal (HTTP ' + code + '): ' + resp.getContentText());
   }
-  if (r.code >= 200 && r.code < 300) return true;
-  if (r.code === 409) return true; // uz existuje = stejny e-mail uz v appce je
-  Logger.log('Firestore zapis selhal (HTTP ' + r.code + '): ' + JSON.stringify(r.body));
-  return false;
+  return code;
 }
 
-/** Smaze dokument (napr. pendingImports/abc). 404 = uz neexistuje = OK. */
-function firestoreDeleteDoc(collectionName, docId) {
-  var r = firestoreRequest('delete', '/' + collectionName + '/' + encodeURIComponent(docId));
-  if ((r.code >= 200 && r.code < 300) || r.code === 404) return true;
-  Logger.log('Firestore mazani selhalo (HTTP ' + r.code + '): ' + JSON.stringify(r.body));
-  return false;
-}
-
-/**
- * Najde dokumenty v kolekci podle jedne podminky.
- * op: 'IN', 'LESS_THAN', ... ; value = hodnota ve formatu Firestore REST.
- * Vraci pole { id, fields }.
- */
-function firestoreQuery(collectionName, fieldPath, op, value) {
-  var r = firestoreRequest('post', ':runQuery', {
-    structuredQuery: {
-      from: [{ collectionId: collectionName }],
-      where: { fieldFilter: { field: { fieldPath: fieldPath }, op: op, value: value } },
-      limit: 500
-    }
-  });
-  if (r.code !== 200) {
-    throw new Error('Firestore dotaz selhal (HTTP ' + r.code + '): ' + JSON.stringify(r.body));
-  }
-  return (r.body || []).filter(function (x) { return x.document; }).map(function (x) {
-    var name = x.document.name;
-    return { id: name.substring(name.lastIndexOf('/') + 1), fields: x.document.fields || {} };
-  });
-}
-
-function pushPendingImport(counts, sender, dateStr, snippet, bodyFull, needsReview, msgId) {
+function pushPendingImport(counts, sender, dateStr, snippet, bodyFull, needsReview) {
   var fp = counts.FP;
   var kh = counts.KH;
   var pk = counts.PKS;
-  if (!needsReview && fp === 0 && kh === 0 && pk === 0) return true;
+  if (!needsReview && fp === 0 && kh === 0 && pk === 0) return;
 
   var fields = {
     date: fsStr(dateStr),
@@ -897,197 +754,12 @@ function pushPendingImport(counts, sender, dateStr, snippet, bodyFull, needsRevi
     needsReview: { booleanValue: !!needsReview },
     sourceSnippet: fsStr(snippet),
     sourceBody: fsStr(bodyFull || ''),
-    gmailMessageId: fsStr(msgId || ''),
-    status: fsStr('new'),
     createdAt: fsStr(new Date().toISOString())
   };
-  return firestoreCreateDoc(PENDING_IMPORTS_COLLECTION, fields, msgId);
+  firestoreCreateDoc(PENDING_IMPORTS_COLLECTION, fields);
 }
 
-/**
- * "Jsem nazivu" - zapise cas posledniho behu do settings/scriptStatus.
- * Appka podle toho pozna, ze skript bezi. Zapisuje nejvys 1x za 5 minut.
- */
-function writeHeartbeat() {
-  var cache = CacheService.getScriptCache();
-  if (cache.get('heartbeatDone')) return;
-  try {
-    var r = firestoreRequest('patch', '/settings/scriptStatus', {
-      fields: { lastRun: fsStr(new Date().toISOString()), version: fsStr('5.0') }
-    });
-    if (r.code >= 200 && r.code < 300) {
-      cache.put('heartbeatDone', '1', HEARTBEAT_EVERY_MIN * 60);
-    } else {
-      Logger.log('Heartbeat selhal (HTTP ' + r.code + '): ' + JSON.stringify(r.body));
-    }
-  } catch (e) {
-    Logger.log('Heartbeat selhal: ' + e.message);
-  }
-}
-
-// ===========================================================================
-//  MAZANI STOP (verze 5.0)
-// ===========================================================================
-
-/** Kdyz chybi, prepise nadpis posledniho sloupce na "ID zpravy". */
-function ensureIdHeader(sheet) {
-  var cell = sheet.getRange(1, MSG_ID_COL);
-  if (cell.getValue() !== HEADERS[MSG_ID_COL - 1]) cell.setValue(HEADERS[MSG_ID_COL - 1]);
-}
-
-/**
- * Trvale smaze zpravy z Gmailu (bez kose). Potrebuje sluzbu "Gmail API"
- * (v editoru: Sluzby -> + -> Gmail API). Maze po 500 kusech.
- */
-function deleteEmailsPermanently(msgIds) {
-  var ids = (msgIds || []).filter(function (x) { return !!x; });
-  for (var i = 0; i < ids.length; i += 500) {
-    Gmail.Users.Messages.batchDelete({ ids: ids.slice(i, i + 500) }, 'me');
-  }
-  return ids.length;
-}
-
-/**
- * Smaze z tabulky radky, ktere vyhovi podmince keepRow(row) === false.
- * Cte tabulku jednou a zapise zpet jen ponechane radky (rychle i pro tisice).
- */
-function rewriteSheetKeeping(keepRow) {
-  var sheet = SpreadsheetApp.openById(SHEET_ID).getSheets()[0];
-  var last = sheet.getLastRow();
-  if (last < 2) return 0;
-  var width = Math.max(sheet.getLastColumn(), HEADERS.length);
-  var range = sheet.getRange(2, 1, last - 1, width);
-  var data = range.getValues();
-  var kept = data.filter(keepRow);
-  var removed = data.length - kept.length;
-  if (!removed) return 0;
-  range.clearContent();
-  if (kept.length) sheet.getRange(2, 1, kept.length, width).setValues(kept);
-  return removed;
-}
-
-function cutoffDate() {
-  return new Date(Date.now() - RETENTION_DAYS * 24 * 3600 * 1000);
-}
-
-/**
- * CASOVAC KAZDYCH 15 MINUT.
- *  1) Navrhy, ktere dispecer v appce potvrdil nebo zamitl (status
- *     'confirmed' / 'rejected'): smaze e-mail, radek v tabulce a navrh.
- *  2) Pojistka 7 dni (jen kdyz uz probehlo "smazatStaraData").
- */
-function cleanupTraces() {
-  var lock = LockService.getScriptLock();
-  if (!lock.tryLock(1000)) return; // predchozi uklid jeste bezi
-  try {
-    // --- 1) vyrizene navrhy ---
-    var resolved = firestoreQuery(PENDING_IMPORTS_COLLECTION, 'status', 'IN', {
-      arrayValue: { values: [fsStr('confirmed'), fsStr('rejected')] }
-    });
-    if (resolved.length) {
-      var msgIds = resolved.map(function (d) {
-        return (d.fields.gmailMessageId && d.fields.gmailMessageId.stringValue) || '';
-      }).filter(function (x) { return !!x; });
-      var idSet = {};
-      msgIds.forEach(function (id) { idSet[id] = true; });
-
-      // Poradi: nejdriv e-mail a tabulka, navrh az nakonec. Kdyz neco
-      // selze, navrh zustane a priste se uklid zopakuje.
-      deleteEmailsPermanently(msgIds);
-      var rowsRemoved = rewriteSheetKeeping(function (row) { return !idSet[String(row[MSG_ID_COL - 1])]; });
-      var docsRemoved = 0;
-      resolved.forEach(function (d) { if (firestoreDeleteDoc(PENDING_IMPORTS_COLLECTION, d.id)) docsRemoved++; });
-      Logger.log('Uklid vyrizenych: e-mailu ' + msgIds.length + ', radku ' + rowsRemoved + ', navrhu ' + docsRemoved);
-    }
-
-    // --- 2) pojistka 7 dni ---
-    if (PropertiesService.getScriptProperties().getProperty('RETENTION_ENABLED') === '1') {
-      var res = deleteOlderThanRetention();
-      if (res.emails || res.rows || res.docs) {
-        Logger.log('Pojistka ' + RETENTION_DAYS + ' dni: e-mailu ' + res.emails + ', radku ' + res.rows + ', navrhu ' + res.docs);
-      }
-    }
-  } finally {
-    lock.releaseLock();
-  }
-}
-
-/** Najde ID vsech zprav se stitkem GEIS-SVOZY starsich nez 7 dni. */
-function findOldMessageIds() {
-  var ids = [];
-  var pageToken;
-  do {
-    var resp = Gmail.Users.Messages.list('me', {
-      q: 'label:' + LABEL_NAME + ' older_than:' + RETENTION_DAYS + 'd',
-      maxResults: 500,
-      pageToken: pageToken
-    });
-    (resp.messages || []).forEach(function (m) { ids.push(m.id); });
-    pageToken = resp.nextPageToken;
-  } while (pageToken);
-  return ids;
-}
-
-function deleteOlderThanRetention() {
-  var cutoff = cutoffDate();
-  var emails = deleteEmailsPermanently(findOldMessageIds());
-  var rows = rewriteSheetKeeping(function (row) {
-    var d = row[0];
-    return !(d instanceof Date) || d >= cutoff;
-  });
-  var old = firestoreQuery(PENDING_IMPORTS_COLLECTION, 'createdAt', 'LESS_THAN', fsStr(cutoff.toISOString()));
-  var docs = 0;
-  old.forEach(function (d) { if (firestoreDeleteDoc(PENDING_IMPORTS_COLLECTION, d.id)) docs++; });
-  return { emails: emails, rows: rows, docs: docs };
-}
-
-/**
- * SPUSTIT RUCNE - jen ukaze, kolik starych dat by se smazalo. Nic nemaze.
- */
-function nahledStarychDat() {
-  var cutoff = cutoffDate();
-  var emails = findOldMessageIds().length;
-  var sheet = SpreadsheetApp.openById(SHEET_ID).getSheets()[0];
-  var last = sheet.getLastRow();
-  var rows = 0;
-  if (last >= 2) {
-    rows = sheet.getRange(2, 1, last - 1, 1).getValues().filter(function (r) {
-      return r[0] instanceof Date && r[0] < cutoff;
-    }).length;
-  }
-  var docs = firestoreQuery(PENDING_IMPORTS_COLLECTION, 'createdAt', 'LESS_THAN', fsStr(cutoff.toISOString())).length;
-  Logger.log('Starsi nez ' + RETENTION_DAYS + ' dni (pred ' + cutoff.toLocaleString() + '):');
-  Logger.log('  e-mailu v Gmailu:      ' + emails);
-  Logger.log('  radku v tabulce:       ' + rows);
-  Logger.log('  navrhu v appce:        ' + docs);
-  Logger.log('Nic nebylo smazano. Pro smazani spust "smazatStaraData".');
-}
-
-/**
- * SPUSTIT RUCNE JEDNOU - NEVRATNE smaze vsechna data starsi nez 7 dni
- * (e-maily trvale, radky tabulky, navrhy v appce) a zapne automatickou
- * pojistku 7 dni. Pred spustenim si pust "nahledStarychDat".
- * Kdyby to nestihlo vsechno najednou (limit 6 minut), spust znovu.
- */
-function smazatStaraData() {
-  var res = deleteOlderThanRetention();
-  PropertiesService.getScriptProperties().setProperty('RETENTION_ENABLED', '1');
-  Logger.log('Smazano: e-mailu ' + res.emails + ', radku ' + res.rows + ', navrhu ' + res.docs);
-  Logger.log('Automaticka pojistka ' + RETENTION_DAYS + ' dni je zapnuta.');
-}
-
-/**
- * SPUSTIT RUCNE - overi prihlaseni skriptu a zapis do appky.
- * Zalozi testovaci navrh "TEST ZAPIS" (v appce ho pak zamitni).
- */
 function testFirestoreWrite() {
-  try {
-    getFirebaseIdToken(true);
-    Logger.log('1) Prihlaseni skriptu: OK');
-  } catch (e) {
-    Logger.log('1) Prihlaseni skriptu: CHYBA - ' + e.message);
-    return;
-  }
   var dateStr = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd');
   var fields = {
     date: fsStr(dateStr),
@@ -1099,15 +771,10 @@ function testFirestoreWrite() {
     needsReview: { booleanValue: false },
     sourceSnippet: fsStr('Toto je testovaci zapis z Apps Scriptu.'),
     sourceBody: fsStr(''),
-    gmailMessageId: fsStr(''),
-    status: fsStr('new'),
     createdAt: fsStr(new Date().toISOString())
   };
-  var ok = firestoreCreateDoc(PENDING_IMPORTS_COLLECTION, fields);
-  Logger.log('2) Zapis navrhu do appky: ' + (ok ? 'OK' : 'CHYBA (viz radek vyse; 403 = pravidla Firestore nepousti ucet skriptu)'));
-  CacheService.getScriptCache().remove('heartbeatDone');
-  writeHeartbeat();
-  Logger.log('3) Heartbeat zapsan (kdyz vyse neni chyba).');
+  var code = firestoreCreateDoc(PENDING_IMPORTS_COLLECTION, fields);
+  Logger.log('Test dokoncen, HTTP status: ' + code + ' (200/201 = OK, 403 = Firestore pravidla blokuji zapis)');
 }
 
 // ===========================================================================
@@ -1198,7 +865,7 @@ function runParserTests() {
     ['3 kartony 60x40', { FP: 0, KH: 0, PKS: 3 }],
     ['paleta - 1', { FP: 1, KH: 0, PKS: 0 }],
 
-    // --- pulpaleta zapsana jako "½" nebo "1/2" ---
+    // --- pulpaleta zapsana jako "½" nebo "1/2" (ABICOR BINZEL) ---
     ['dnes u nás máme ke svozu 1 a ½ palety.', { FP: 1, KH: 1, PKS: 0 }, true],
     ['dnes u nás máme ke svozu 1 a 1/2 palety.', { FP: 1, KH: 1, PKS: 0 }, true],
     ['ke svozu 3 a ½ palety', { FP: 3, KH: 1, PKS: 0 }],
@@ -1215,7 +882,7 @@ function runParserTests() {
     ['1 a ½ palety, 3 balíky', { FP: 1, KH: 1, PKS: 3 }],
     ['půl hodiny počkáme', { FP: 0, KH: 0, PKS: 0 }],
 
-    // --- DOVOZ prazdnych palet = NEPOCITAT ---
+    // --- DOVOZ prazdnych palet = NEPOCITAT (HRADECKA PEKARNA) ---
     ['Dobrý den,\n\nbylo by možné objednat 80 palet na pátek 24.7.2026?',
       { FP: 0, KH: 0, PKS: 0, intent: 'DELIVERY', hasDate: true }, true],
     ['potřebujeme dovézt 20 prázdných palet', { FP: 0, KH: 0, PKS: 0, intent: 'DELIVERY' }],
