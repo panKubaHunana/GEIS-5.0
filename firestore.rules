@@ -1,0 +1,73 @@
+rules_version = '2';
+
+// =============================================================================
+//  GEIS SVOZY – pravidla databáze (Firestore Security Rules), verze 5.0
+// -----------------------------------------------------------------------------
+//  Kam to patří: konzole Firebase -> Firestore Database -> záložka "Pravidla"
+//  (Rules) -> celý obsah nahradit tímto souborem -> "Publikovat".
+//
+//  Kdo smí co:
+//   • Nikdo nepřihlášený nesmí NIC (ani číst, ani zapisovat).
+//   • Dispečer = přihlášený účet, který má dokument dispatchers/{UID}
+//     s polem role = "dispatcher" nebo "admin". Smí pracovat s daty appky.
+//   • Skript = účet Apps Scriptu, dokument dispatchers/{UID} s role = "script".
+//     Smí jen zakládat a mazat návrhy objednávek a hlásit "jsem naživu".
+//   • Seznam dispečerů (kolekce dispatchers) mění jen správce v konzoli.
+// =============================================================================
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+    function role() {
+      return get(/databases/$(database)/documents/dispatchers/$(request.auth.uid)).data.role;
+    }
+    function isDispatcher() {
+      return signedIn()
+        && exists(/databases/$(database)/documents/dispatchers/$(request.auth.uid))
+        && role() in ['dispatcher', 'admin'];
+    }
+    function isScript() {
+      return signedIn()
+        && exists(/databases/$(database)/documents/dispatchers/$(request.auth.uid))
+        && role() == 'script';
+    }
+
+    // Seznam oprávněných účtů: každý si smí přečíst jen svůj záznam.
+    // Zapisovat sem nesmí nikdo z appky (jen správce v konzoli).
+    match /dispatchers/{uid} {
+      allow read: if signedIn() && request.auth.uid == uid;
+      allow write: if false;
+    }
+
+    // Návrhy objednávek z e-mailu
+    match /pendingImports/{id} {
+      allow read: if isDispatcher() || isScript();
+      allow create: if isScript();
+      // Dispečer smí návrh jen označit jako vyřízený (potvrzeno / zamítnuto).
+      allow update: if isDispatcher()
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['status', 'resolvedAt', 'resolvedBy'])
+        && request.resource.data.status in ['confirmed', 'rejected'];
+      // Mazat smí skript (po smazání e-mailu) a správce.
+      allow delete: if isScript() || (isDispatcher() && role() == 'admin');
+    }
+
+    // Nastavení appky; dokument scriptStatus zapisuje jen skript.
+    match /settings/{docId} {
+      allow read: if isDispatcher();
+      allow write: if (docId != 'scriptStatus' && isDispatcher())
+                   || (docId == 'scriptStatus' && isScript());
+    }
+
+    // Data dispečinku
+    match /dailyTargets/{id}  { allow read, write: if isDispatcher(); }
+    match /pickups/{id}       { allow read, write: if isDispatcher(); }
+    match /trailerPlans/{id}  { allow read, write: if isDispatcher(); }
+    match /driverCards/{id}   { allow read, write: if isDispatcher(); }
+    match /customerCards/{id} { allow read, write: if isDispatcher(); }
+
+    // Všechno ostatní je zavřené.
+  }
+}
